@@ -4,6 +4,7 @@ import ai.nubase.common.config.AuthConfig;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
@@ -34,6 +35,7 @@ public class RateLimiterService {
 
     private final Map<String, Deque<Long>> windows = new ConcurrentHashMap<>();
     private final Map<String, FailureState> failures = new ConcurrentHashMap<>();
+    private volatile long lastRedisFallbackWarnedAtMillis;
 
     private record FailureState(int count, long lockedUntilMillis) {}
 
@@ -52,9 +54,80 @@ public class RateLimiterService {
             return;
         }
         if (useRedis()) {
-            checkRateRedis(cfg, action, identifier);
+            try {
+                checkRateRedis(cfg, action, identifier);
+                return;
+            } catch (RedisConnectionFailureException e) {
+                warnRedisFallback(e);
+            }
+        }
+        checkRateLocal(cfg, action, identifier);
+    }
+
+    /**
+     * Throw if the identity is currently locked out due to too many failed sign-ins.
+     */
+    public void assertNotLockedOut(String identifier) {
+        AuthConfig.RateLimitSettings cfg = effectiveAuthConfig.rateLimit();
+        if (!cfg.isEnabled()) {
             return;
         }
+        if (useRedis()) {
+            try {
+                if (Boolean.TRUE.equals(redisTemplate.hasKey("rl:lock:" + tenant() + ":" + identifier))) {
+                    throw new RateLimitExceededException("Too many failed attempts. Account temporarily locked.");
+                }
+                return;
+            } catch (RedisConnectionFailureException e) {
+                warnRedisFallback(e);
+            }
+        }
+        assertNotLockedOutLocal(identifier);
+    }
+
+    private void assertNotLockedOutLocal(String identifier) {
+        FailureState state = failures.get(lockKey(identifier));
+        if (state != null && state.lockedUntilMillis() > System.currentTimeMillis()) {
+            long secs = (state.lockedUntilMillis() - System.currentTimeMillis()) / 1000 + 1;
+            throw new RateLimitExceededException(
+                    "Too many failed attempts. Account temporarily locked for " + secs + "s.");
+        }
+    }
+
+    /** Record a failed sign-in; lock the identity once the threshold is crossed. */
+    public void recordFailure(String identifier) {
+        AuthConfig.RateLimitSettings cfg = effectiveAuthConfig.rateLimit();
+        if (!cfg.isEnabled()) {
+            return;
+        }
+        if (useRedis()) {
+            try {
+                recordFailureRedis(cfg, identifier);
+                return;
+            } catch (RedisConnectionFailureException e) {
+                warnRedisFallback(e);
+            }
+        }
+        recordFailureLocal(cfg, identifier);
+    }
+
+    /** Clear failed-attempt state after a successful sign-in. */
+    public void recordSuccess(String identifier) {
+        if (useRedis()) {
+            try {
+                redisTemplate.delete("rl:fail:" + tenant() + ":" + identifier);
+                redisTemplate.delete("rl:lock:" + tenant() + ":" + identifier);
+                return;
+            } catch (RedisConnectionFailureException e) {
+                warnRedisFallback(e);
+            }
+        }
+        failures.remove(lockKey(identifier));
+    }
+
+    // ---------------------------------------------------------------- Local backend
+
+    private void checkRateLocal(AuthConfig.RateLimitSettings cfg, String action, String identifier) {
         String key = key(action, identifier);
         long now = System.currentTimeMillis();
         long windowMs = cfg.getWindowSeconds() * 1000L;
@@ -72,38 +145,7 @@ public class RateLimiterService {
         }
     }
 
-    /**
-     * Throw if the identity is currently locked out due to too many failed sign-ins.
-     */
-    public void assertNotLockedOut(String identifier) {
-        AuthConfig.RateLimitSettings cfg = effectiveAuthConfig.rateLimit();
-        if (!cfg.isEnabled()) {
-            return;
-        }
-        if (useRedis()) {
-            if (Boolean.TRUE.equals(redisTemplate.hasKey("rl:lock:" + tenant() + ":" + identifier))) {
-                throw new RateLimitExceededException("Too many failed attempts. Account temporarily locked.");
-            }
-            return;
-        }
-        FailureState state = failures.get(lockKey(identifier));
-        if (state != null && state.lockedUntilMillis() > System.currentTimeMillis()) {
-            long secs = (state.lockedUntilMillis() - System.currentTimeMillis()) / 1000 + 1;
-            throw new RateLimitExceededException(
-                    "Too many failed attempts. Account temporarily locked for " + secs + "s.");
-        }
-    }
-
-    /** Record a failed sign-in; lock the identity once the threshold is crossed. */
-    public void recordFailure(String identifier) {
-        AuthConfig.RateLimitSettings cfg = effectiveAuthConfig.rateLimit();
-        if (!cfg.isEnabled()) {
-            return;
-        }
-        if (useRedis()) {
-            recordFailureRedis(cfg, identifier);
-            return;
-        }
+    private void recordFailureLocal(AuthConfig.RateLimitSettings cfg, String identifier) {
         String key = lockKey(identifier);
         failures.compute(key, (k, prev) -> {
             int count = (prev == null ? 0 : prev.count()) + 1;
@@ -114,16 +156,6 @@ public class RateLimiterService {
             }
             return new FailureState(count, lockedUntil);
         });
-    }
-
-    /** Clear failed-attempt state after a successful sign-in. */
-    public void recordSuccess(String identifier) {
-        if (useRedis()) {
-            redisTemplate.delete("rl:fail:" + tenant() + ":" + identifier);
-            redisTemplate.delete("rl:lock:" + tenant() + ":" + identifier);
-            return;
-        }
-        failures.remove(lockKey(identifier));
     }
 
     // ---------------------------------------------------------------- Redis backend
@@ -151,6 +183,15 @@ public class RateLimiterService {
                     Duration.ofSeconds(cfg.getLockoutSeconds()));
             log.warn("Identity '{}' locked out after {} failed attempts (redis)", identifier, n);
         }
+    }
+
+    private void warnRedisFallback(RedisConnectionFailureException e) {
+        long now = System.currentTimeMillis();
+        if (now - lastRedisFallbackWarnedAtMillis < 60_000L) {
+            return;
+        }
+        lastRedisFallbackWarnedAtMillis = now;
+        log.warn("Redis rate limiter unavailable; falling back to in-process state: {}", e.toString());
     }
 
     private String key(String action, String identifier) {
