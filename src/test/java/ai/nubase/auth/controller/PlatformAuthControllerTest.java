@@ -9,17 +9,21 @@ import ai.nubase.auth.dto.request.platform.PlatformVerifyEmailRequest;
 import ai.nubase.auth.service.PlatformAuthService;
 import ai.nubase.auth.service.PlatformAuthService.AuthOutcome;
 import ai.nubase.auth.service.PlatformOAuthService;
+import ai.nubase.platform.mail.PlatformEmailService.PlatformEmailDeliveryException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 
 import static ai.nubase.test.ControllerTestSupport.json;
 import static ai.nubase.test.ControllerTestSupport.mockMvc;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -160,6 +164,38 @@ class PlatformAuthControllerTest {
                 .andExpect(jsonPath("$.email").value("admin@example.com"));
 
         verify(platformAuthService).describe(userId);
+    }
+
+    @Test
+    void passwordOtpReturnsOkWhenCodeIsIssued() throws Exception {
+        UUID userId = UUID.randomUUID();
+        when(platformAuthService.validateAndGetSubject("valid-token")).thenReturn(userId);
+
+        mvc.perform(post("/auth/v1/platform/password/otp")
+                        .header("Authorization", "Bearer valid-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json(Map.of("currentPassword", "current-password"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(true));
+
+        verify(platformAuthService).requestPasswordOtp(userId, "current-password");
+    }
+
+    @Test
+    void passwordOtpReturnsBadGatewayWhenEmailCannotBeSent() throws Exception {
+        UUID userId = UUID.randomUUID();
+        when(platformAuthService.validateAndGetSubject("valid-token")).thenReturn(userId);
+        doThrow(new PlatformEmailDeliveryException("Could not send verification email",
+                new RuntimeException("smtp failed")))
+                .when(platformAuthService).requestPasswordOtp(eq(userId), eq("current-password"));
+
+        mvc.perform(post("/auth/v1/platform/password/otp")
+                        .header("Authorization", "Bearer valid-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json(Map.of("currentPassword", "current-password"))))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.error").value("email_delivery_failed"))
+                .andExpect(jsonPath("$.message").value("Could not send verification email"));
     }
 
     private PlatformSignUpRequest signUpRequest(String email, String password) {

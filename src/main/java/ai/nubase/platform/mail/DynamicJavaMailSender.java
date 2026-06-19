@@ -52,6 +52,9 @@ public class DynamicJavaMailSender implements JavaMailSender {
     @Value("${spring.mail.password:}")
     private String defaultPassword;
 
+    @Value("${spring.mail.properties.mail.smtp.ssl.enable:}")
+    private String defaultSslEnabled;
+
     /** Volatile so a rebuild on settings change is visible to sends in flight. */
     private volatile JavaMailSenderImpl delegate;
 
@@ -75,7 +78,9 @@ public class DynamicJavaMailSender implements JavaMailSender {
         int port = parseInt(s.get("port"), defaultPort);
         String username = firstNonBlank(s.get("username"), defaultUsername);
         String password = firstNonBlank(s.get("password"), defaultPassword);
-        boolean starttls = parseBool(s.get("starttls_enabled"), true);
+        String sslSetting = firstNonBlank(s.get("ssl_enabled"), defaultSslEnabled);
+        boolean ssl = parseBool(sslSetting, port == 465);
+        boolean starttls = ssl ? false : parseBool(s.get("starttls_enabled"), true);
         boolean auth = parseBool(s.get("auth"), username != null && !username.isEmpty());
 
         JavaMailSenderImpl impl = new JavaMailSenderImpl();
@@ -89,11 +94,15 @@ public class DynamicJavaMailSender implements JavaMailSender {
         props.put("mail.transport.protocol", "smtp");
         props.put("mail.smtp.auth", Boolean.toString(auth));
         props.put("mail.smtp.starttls.enable", Boolean.toString(starttls));
+        props.put("mail.smtp.ssl.enable", Boolean.toString(ssl));
+        props.put("mail.smtp.connectiontimeout", firstNonBlank(s.get("connection_timeout_ms"), "10000"));
+        props.put("mail.smtp.timeout", firstNonBlank(s.get("read_timeout_ms"), "10000"));
+        props.put("mail.smtp.writetimeout", firstNonBlank(s.get("write_timeout_ms"), "10000"));
 
         this.delegate = impl;
-        log.info("Mail sender rebuilt: host={} port={} starttls={} auth={} username={}",
+        log.info("Mail sender rebuilt: host={} port={} ssl={} starttls={} auth={} username={}",
                 host == null || host.isEmpty() ? "<unset>" : host,
-                port, starttls, auth,
+                port, ssl, starttls, auth,
                 username == null || username.isEmpty() ? "<unset>" : "***");
     }
 
