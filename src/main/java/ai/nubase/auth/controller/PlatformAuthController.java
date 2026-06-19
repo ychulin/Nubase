@@ -14,6 +14,7 @@ import ai.nubase.auth.service.PlatformAuthService;
 import ai.nubase.auth.service.PlatformAuthService.AuthOutcome;
 import ai.nubase.auth.service.PlatformOAuthService;
 import ai.nubase.auth.service.RateLimiterService.RateLimitExceededException;
+import ai.nubase.platform.mail.PlatformEmailService.PlatformEmailDeliveryException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -149,6 +150,9 @@ public class PlatformAuthController {
         } catch (IllegalArgumentException e) {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                     .body(Map.of("error", "invalid_password", "message", e.getMessage()));
+        } catch (PlatformEmailDeliveryException e) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                    .body(Map.of("error", "email_delivery_failed", "message", e.getMessage()));
         } catch (Exception e) {
             log.error("Platform password OTP request failed", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)

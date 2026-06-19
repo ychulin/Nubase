@@ -48,8 +48,8 @@ public class PlatformEmailService {
     }
 
     /**
-     * Send a verification code. Failures are logged, not thrown — the caller has already persisted
-     * the code; a transient SMTP error should not roll back the issuing transaction.
+     * Send a verification code. Failures are rethrown so the caller does not report a code as
+     * delivered when SMTP rejected it or could not be reached.
      */
     public void sendOtp(String to, String code, Purpose purpose, long ttlSeconds) {
         try {
@@ -63,6 +63,13 @@ public class PlatformEmailService {
             log.info("Platform OTP email sent to {} (purpose={})", to, purpose);
         } catch (Exception e) {
             log.error("Failed to send platform OTP email to {} (purpose={})", to, purpose, e);
+            throw new PlatformEmailDeliveryException("Could not send verification email", e);
+        }
+    }
+
+    public static class PlatformEmailDeliveryException extends RuntimeException {
+        public PlatformEmailDeliveryException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 
